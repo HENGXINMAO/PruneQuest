@@ -96,6 +96,63 @@ that original baseline protocol even when moved out of the run. Detached checkpo
 without a recorded protocol, or incomplete baseline records, still produce an
 evaluation score with retention marked unavailable in the output and provenance.
 
+### Preference recovery
+
+With the `recovery` extra installed, use a pruned student, its original unpruned
+checkpoint as a frozen reference, and a native benchmark. Both models must fit on
+the same device alongside the sampled batch, gradients and optimizer state.
+Use compatible tokenizers and vocabulary sizes. The caller is responsible for
+supplying the original checkpoint.
+
+```bash
+prunequest recover --method dpo --checkpoint ./pruned --teacher ./original \
+  --output ./recovered-dpo --benchmark gsm8k --steps 20 --num-generations 4 \
+  --max-new-tokens 256 --max-length 1024 --beta 0.1 --seed 42
+```
+
+Each attempt samples a fresh group of completions from the student for one
+training prompt. The native evaluator gives each completion a binary reward for
+its final answer. Intermediate reasoning is ungraded. Use GSM8K or a native YAML
+spec with a higher-is-better answer metric. Separate training files, perplexity,
+LM-Eval and `optimize --recover` are unsupported for preference training.
+
+**DPO** pairs the highest and lowest rewards within a prompt, taking the first
+occurrence on ties. It applies the [DPO objective](https://arxiv.org/html/2305.18290v3)
+to the difference in completion log probabilities relative to the frozen reference.
+`--beta` scales this margin. Sampled KL is a diagnostic for DPO.
+
+**GRPO** uses all the completions in each group with distinct rewards. It
+centers rewards per prompt and divides by the group's population standard
+deviation. Tied groups have zero advantages and are skipped. Following
+[DeepSeekMath, section 4.1](https://arxiv.org/html/2402.03300v1), the loss uses
+clipped token probability ratios and a sampled KL penalty toward the frozen
+reference. Tokens are averaged within each completion before averaging completions.
+
+```bash
+prunequest recover --method grpo --checkpoint ./pruned --teacher ./original \
+  --output ./recovered-grpo --benchmark gsm8k --steps 20 --num-generations 4 \
+  --max-new-tokens 256 --max-length 1024 --beta 0.1 --clip-epsilon 0.2 --seed 42
+```
+
+GRPO takes one update per informative batch and samples again from the updated
+student. The probability ratio compares the current student with its sampling-time
+log probabilities, so it should be close to one before each update. The clipping
+interval is `[1 - epsilon, 1 + epsilon]`. The separate reference supplies only
+the KL penalty, weighted by `--beta`. A balanced group can produce a near-zero
+loss and still give a nonzero gradient.
+
+Sampling uses temperature 1 without top-k or nucleus filtering. The first EOS
+counts toward the completion. The prompt and generation budget must fit within
+`--max-length` and both model context windows. The sampling seed leaves the
+benchmark's partition seed unchanged. Larger groups increase peak memory.
+
+`--steps` bounds attempts. An all-tied group skips the update. If all attempts
+tie, recovery exits without exporting a checkpoint. Check the answer format or
+increase the generation budget. On success, `provenance.json` includes
+`recovery.attempts`, `steps_completed` and `step_metrics` with rewards, token
+counts, skipped groups, loss and sampled KL. DPO records the preference margin.
+GRPO records the mean probability ratio and standard deviation of valid advantages.
+
 ## Other workflows
 
 ```bash
